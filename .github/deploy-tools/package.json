@@ -1,0 +1,8 @@
+{
+  "name": "openclaims-deploy-tools",
+  "private": true,
+  "description": "The deploy job's only npm install (wrangler, exact). Installed with npm ci --ignore-scripts from this lockfile; nothing else from the repo runs in the deploy job. Bump with a reviewed PR.",
+  "dependencies": {
+    "wrangler": "4.159.0"
+  }
+}

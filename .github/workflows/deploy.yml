@@ -1,40 +1,104 @@
 name: Deploy to Cloudflare Pages
 
+# Deploys the static openclaims.global site to the openclaims Pages project (OM CI secrets
+# standard, 2026-11-20; off the shared 1Password CI token 2026-11-29).
+#
+# build   No secrets. Uploads public/ as an artifact (the site has no build step).
+# deploy  main only, in the "production" environment. Checks out only .github/deploy-tools
+#         (wrangler pinned exactly by its lockfile, installed with --ignore-scripts), downloads
+#         the artifact into the runner's temp directory (outside the working directory, so no
+#         .env or wrangler config from the site is ever read), refuses a site that would run
+#         code on Cloudflare (_worker.js, _routes.json, functions/), and runs
+#         `wrangler pages deploy`. CLOUDFLARE_API_TOKEN is the environment's secret (an
+#         account-owned, Pages-only token) and only the deploy step sees it.
+
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
+permissions: {}
+
 jobs:
-  deploy:
-    runs-on: ubuntu-latest
+  build:
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
-    env:
-      # The Cloudflare API token is pulled from 1Password at run time, via the OpenMined
-      # CI service account. The deploy is skipped (not failed) until OP_SERVICE_ACCOUNT_TOKEN
-      # is set. CLOUDFLARE_ACCOUNT_ID is a plain repo secret (an identifier, not a credential).
-      OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Deploy notice (1Password not configured)
-        if: env.OP_SERVICE_ACCOUNT_TOKEN == ''
-        run: echo "::notice::OP_SERVICE_ACCOUNT_TOKEN is not set — skipping deploy."
-
-      - name: Load Cloudflare token from 1Password
-        if: env.OP_SERVICE_ACCOUNT_TOKEN != ''
-        uses: 1password/load-secrets-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          export-env: true
-        env:
-          # 1Password "Cloudflare — internal + share Pages deploy" (Workflow Credentials vault)
-          CLOUDFLARE_API_TOKEN: op://ykxy4sgjfvwqrljzmss2uodwqu/44zdu3dxukwkvnwnirecod34sm/credential
+          persist-credentials: false
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site
+          path: public/
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read   # the sparse checkout of .github/deploy-tools only
+    env:
+      CLOUDFLARE_ACCOUNT_ID: 7c0f9f2cb7d9c864f7c81543f77127df   # OpenMined (an identifier, not a secret)
+      CLOUDFLARE_API_BASE_URL: https://api.cloudflare.com/client/v4
+      WRANGLER_SEND_METRICS: 'false'
+      PROJECT: openclaims
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/deploy-tools
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Install wrangler from the committed lockfile (no install scripts)
+        # Installed in the runner's temp directory and called by absolute path; its bin
+        # directory never goes on PATH.
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools"
+          cp .github/deploy-tools/package.json .github/deploy-tools/package-lock.json "$RUNNER_TEMP/tools/"
+          cd "$RUNNER_TEMP/tools" && npm ci --ignore-scripts --no-audit --no-fund
+          echo "WRANGLER=$RUNNER_TEMP/tools/node_modules/.bin/wrangler" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/tools/node_modules/.bin/wrangler" --version
+
+      - name: Download the built site (outside the working directory)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: ${{ runner.temp }}/site
+
+      - name: Refuse a site that would run code on Cloudflare
+        # Pages runs a root _worker.js (file or folder) as a Worker and reads _routes.json for
+        # it; wrangler also builds a functions/ folder. The site is static, so none of these
+        # may be at the site root. Symlinks aren't allowed either.
+        run: |
+          set -euo pipefail
+          S="$RUNNER_TEMP/site"
+          [ -f "$S/index.html" ] || { echo "::error::The artifact doesn't look like the site."; exit 1; }
+          for n in _worker.js _routes.json functions; do
+            if [ -e "$S/$n" ]; then echo "::error::The site root has $n, which would run code on Cloudflare."; exit 1; fi
+          done
+          if [ -n "$(find "$S" -type l -print -quit)" ]; then echo "::error::The site has symlinks."; find "$S" -type l; exit 1; fi
 
       - name: Deploy to Cloudflare Pages
-        if: env.OP_SERVICE_ACCOUNT_TOKEN != ''
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ env.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy public --project-name=openclaims --branch=main
+        # Run from the tools directory: no wrangler config, .env or functions/ there.
+        working-directory: ${{ runner.temp }}/tools
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "::error::The production environment's CLOUDFLARE_API_TOKEN isn't set, so nothing was deployed."; exit 1; }
+          "$WRANGLER" pages deploy "$RUNNER_TEMP/site" --project-name="$PROJECT" --branch=main --commit-hash="$GITHUB_SHA" --commit-dirty=true

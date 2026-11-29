@@ -1,0 +1,6 @@
+# Every change needs a review from @OpenMined/web-publish-owners. Nobody outside that team edits
+# this repo yet; if someone starts publishing content here, leave only their folder unowned.
+* @OpenMined/web-publish-owners
+
+# This file owns itself.
+/.github/CODEOWNERS @OpenMined/web-publish-owners
